@@ -22,8 +22,15 @@ class TrainerFullSet:
         self.val_set_ratio = 0.4          #validation to whole dataset ratio
         self.test_set_ratio = 0.4         #test to whole dataset ratio
         self.is_PINN = True               #is PINN used while training
-        self.learning_rate = 5e-3
-        self.patience = 20
+        self.learning_rate = 1e-3
+        self.patience = 50
+
+        self.lambda_pinn = 1e-6       #initial weights for the loss function
+        self.lambda_interface = 1e-6
+        self.lambda_traction = 1e-6
+
+        self.weight_annealing = False
+        self.alpha = 0.01
         
         self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
@@ -154,9 +161,33 @@ class TrainerFullSet:
                 (lam+mu)*(dux_dzdx+duy_dzdy+duz_dzdz)+mu*(duz_dxdx+duz_dydy+duz_dzdz)
 
     def collocation_points(self, n_points):
-        points_pinn = 62*torch.rand(n_points,3,device=self.device)-31
+        #points_pinn = 62*torch.rand(n_points,3,device=self.device)-31
+        points_pinn = 4*torch.rand(n_points,3,device=self.device)-2
         mat_params_pinn = 100*torch.rand(n_points,4,device=self.device)
         return torch.cat([points_pinn,mat_params_pinn],1)
+
+    def collocation_points_close_to_interface(self, n_points, dist):
+        points = torch.empty((0,3),device=self.device)
+
+        while len(points) < n_points:
+            n_new_points = n_points - len(points)
+
+            new_points = (2*(1.0+dist)*torch.rand(1,3,device=self.device)-(1.0+dist))
+
+            inclusion_x = (new_points[:,0] <= 1.0 - dist) & (new_points[:,0] >= -(1.0 - dist))
+            inclusion_y = (new_points[:,1] <= 1.0 - dist) & (new_points[:,1] >= -(1.0 - dist))
+            inclusion_z = (new_points[:,2] <= 1.0 - dist) & (new_points[:,2] >= -(1.0 - dist))
+
+            inclusion = inclusion_x & inclusion_y & inclusion_z
+
+            is_inside = ~ inclusion
+        
+            new_points = new_points[is_inside]
+
+            points = torch.cat([points,new_points],dim=0)
+
+        mat_params_pinn = 100*torch.rand(n_points,4,device=self.device)
+        return torch.cat([points,mat_params_pinn],1)
 
     def interface_points(self, n_points, direction, value):
         points = 2*torch.rand(n_points,3,device=self.device)-1.0
@@ -203,11 +234,61 @@ class TrainerFullSet:
 
         return stress_inclusion, stress_matrix
 
+    def learning_rates_update(self, loss_data, loss_pinn, loss_interface, loss_traction):
+        grads_data = torch.autograd.grad(loss_data, self.model.parameters(), retain_graph=True)
+        grads_pinn = torch.autograd.grad(loss_pinn, self.model.parameters(), retain_graph=True, allow_unused=True)
+        grads_interface = torch.autograd.grad(loss_interface, self.model.parameters(), retain_graph=True)
+        grads_traction = torch.autograd.grad(loss_traction, self.model.parameters(), retain_graph=True, allow_unused=True)
+
+        grads_data_flattened = []
+        grads_pinn_flattened = []
+        grads_interface_flattened = []
+        grads_traction_flattened = []
+
+        for grad in grads_data:
+            grads_data_flattened.append(torch.flatten(grad))
+
+        grads_data_flattened = torch.cat(grads_data_flattened)
+        grads_data_flattened_abs = torch.abs(grads_data_flattened)
+        grad_data_mean = torch.mean(grads_data_flattened_abs).item()
+        
+        for grad in grads_pinn:
+            if grad != None:
+                grads_pinn_flattened.append(torch.flatten(grad))
+            
+        grads_pinn_flattened = torch.cat(grads_pinn_flattened)
+        grads_pinn_flattened_abs = torch.abs(grads_pinn_flattened)
+        grad_pinn_mean = torch.mean(grads_pinn_flattened_abs).item()
+
+        for grad in grads_interface:
+            grads_interface_flattened.append(torch.flatten(grad))
+
+        grads_interface_flattened = torch.cat(grads_interface_flattened)
+        grads_interface_flattened_abs = torch.abs(grads_interface_flattened)
+        grad_interface_mean = torch.mean(grads_interface_flattened_abs).item()
+
+        for grad in grads_traction:
+            if grad != None:
+                grads_traction_flattened.append(torch.flatten(grad))
+
+        grads_traction_flattened = torch.cat(grads_traction_flattened)
+        grads_traction_flattened_abs = torch.abs(grads_traction_flattened)
+        grad_traction_mean = torch.mean(grads_traction_flattened_abs).item()
+
+        lambda_pinn_new = grad_data_mean/grad_pinn_mean
+        lambda_interface_new = grad_data_mean/grad_interface_mean
+        lambda_traction_new = grad_data_mean/grad_traction_mean
+
+        self.lambda_pinn = (1-self.alpha)*self.lambda_pinn+self.alpha*lambda_pinn_new
+        self.lambda_interface = (1-self.alpha)*self.lambda_interface+self.alpha*lambda_interface_new
+        self.lambda_traction = (1-self.alpha)*self.lambda_traction+self.alpha*lambda_traction_new
+
     def train_update(self):
         loss_data_epoch = 0.0
         
         if self.is_PINN:
-            collocation_points = self.collocation_points(50) #collocation points
+            collocation_points = self.collocation_points(1000) #collocation points
+            #collocation_points = self.collocation_points_close_to_interface(1000,0.2) #collocation points
             
             points_interface_xl = self.interface_points(100,0,-1)             #interface points
             points_interface_xh = self.interface_points(100,0,1)
@@ -249,8 +330,19 @@ class TrainerFullSet:
                 traction_matrix_z = torch.matmul(stress_matrix_z,torch.tensor([0.0,0.0,1.0],device=self.device))
 
                 loss_traction = self.loss_fn(traction_inclusion_x,traction_matrix_x) + self.loss_fn(traction_inclusion_y,traction_matrix_y) + self.loss_fn(traction_inclusion_z,traction_matrix_z)
+
+                if self.weight_annealing:
+                    self.learning_rates_update(loss_data, loss_pinn, loss_interface, loss_traction)
+                    #self.learning_rates_update(loss_data, loss_pinn, None, None)
+
+                    print(f"Residue weight: {self.lambda_pinn}")
+                    print(f"Interfafce weight: {self.lambda_interface}")
+                    print(f"Traction weight: {self.lambda_traction}")
                 
-                loss = loss_data + loss_pinn + loss_interface + loss_traction
+                
+                loss = loss_data + self.lambda_pinn*loss_pinn + self.lambda_interface*loss_interface + self.lambda_traction*loss_traction
+                #loss = loss_data + self.lambda_pinn*loss_pinn
+                
             else:
                 loss = loss_data
         
