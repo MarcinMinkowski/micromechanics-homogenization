@@ -208,10 +208,10 @@ class TrainerSplitConfs:
         def unscaled_output(params,X,region):
             return functional_call(self.model,(params),(X),kwargs=region)*self.scale_tensor + self.mean_tensor
         
-        lambda_inclusion = X[:,3:4].unsqueeze(-1).unsqueeze(-1)
-        mu_inclusion = X[:,4:5].unsqueeze(-1).unsqueeze(-1)
-        lambda_matrix = X[:,5:6].unsqueeze(-1).unsqueeze(-1)
-        mu_matrix = X[:,6:7].unsqueeze(-1).unsqueeze(-1)
+        lambda_inclusion = X[:,3:4].unsqueeze(-1)
+        mu_inclusion = X[:,4:5].unsqueeze(-1)
+        lambda_matrix = X[:,5:6].unsqueeze(-1)
+        mu_matrix = X[:,6:7].unsqueeze(-1)
 
         jac_single = jacrev(unscaled_output,argnums=1)
 
@@ -219,8 +219,6 @@ class TrainerSplitConfs:
 
         params = dict(self.model.named_parameters())
         
-        #jacobian_inclusion = vmap(jacrev(unscaled_inclusion_output))(X)
-        #jacobian_matrix = vmap(jacrev(unscaled_matrix_output))(X)
 
         jacobian_inclusion = compute_jacobian_batch(params, X, {'region' : 'inclusion'})
         jacobian_matrix = compute_jacobian_batch(params, X, {'region' : 'matrix'})
@@ -234,7 +232,7 @@ class TrainerSplitConfs:
         strain_inclusion_trace = torch.diagonal(strain_inclusion,dim1=-2,dim2=-1).sum(1).unsqueeze(-1).unsqueeze(-1)
         strain_matrix_trace = torch.diagonal(strain_matrix,dim1=-2,dim2=-1).sum(1).unsqueeze(-1).unsqueeze(-1)
 
-        stress_inclusion = lambda_inclusion*(torch.eye(3,device=self.device).repeat(len(X),1,1))*strain_inclusion_trace+2*mu_inclusion*strain_inclusion
+        stress_inclusion = lambda_inclusion*torch.eye(3,device=self.device)*strain_inclusion_trace+2*mu_inclusion*strain_inclusion
         stress_matrix = lambda_matrix*torch.eye(3,device=self.device)*strain_matrix_trace+2*mu_matrix*strain_matrix
 
         return stress_inclusion, stress_matrix
